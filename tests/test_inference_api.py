@@ -6,6 +6,8 @@ import os
 import pickle
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -266,6 +268,152 @@ class TestInferenceApiProcessHelpers(unittest.TestCase):
             finally:
                 logging.disable(logging.NOTSET)
                 pipeline._shutdown_executors()
+
+
+def _load_track_progress_rich():
+    # `_load_inference_api` drops mp_util from sys.modules, so reach it through a function it imported.
+    return _load_inference_api().terminate_processes.__globals__['track_progress_rich']
+
+
+class TestTrackProgressRich(unittest.TestCase):
+
+    def setUp(self):
+        self.track = _load_track_progress_rich()
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        self.save = str(Path(tmpdir.name) / 'cache.pkl')
+        self.called = []
+
+    def judge(self, i):
+        self.called.append(i)
+        if i == 0:
+            time.sleep(0.05)
+            raise ValueError('no rating')
+        time.sleep(0.3)
+        return f'answer {i}'
+
+    def test_error_keeps_running_calls_and_cancels_queued_ones(self):
+        _dump({'old': 'kept'}, self.save)
+        with self.assertRaisesRegex(ValueError, 'no rating'):
+            self.track(self.judge, list(range(20)), nproc=4, save=self.save, keys=list(range(20)))
+
+        self.assertLess(len(self.called), 10)
+        expected = {i: f'answer {i}' for i in self.called if i != 0}
+        self.assertEqual(_load(self.save), {'old': 'kept', **expected})
+
+    def test_error_without_save_file_cancels_queued_calls(self):
+        with self.assertRaisesRegex(ValueError, 'no rating'):
+            self.track(self.judge, list(range(20)), nproc=4)
+        self.assertLess(len(self.called), 10)
+
+    def test_interrupt_during_any_save_leaves_a_complete_file(self):
+        # Saves: 1 creates the file, 2-4 follow the results, 5 runs after the loop.
+        for interrupt_at in range(2, 6):
+            with self.subTest(interrupt_at=interrupt_at):
+                Path(self.save).unlink(missing_ok=True)
+                saves = []
+
+                def interrupted_dump(data, path):
+                    saves.append(path)
+                    if len(saves) == interrupt_at:
+                        Path(path).write_bytes(b'')
+                        raise KeyboardInterrupt
+                    _dump(data, path)
+
+                with self.assertRaises(KeyboardInterrupt):
+                    self.track(str, [1, 2, 3], nproc=3, save=self.save, keys=[1, 2, 3], save_func=interrupted_dump)
+                self.assertLessEqual(_load(self.save).items(), {1: '1', 2: '2', 3: '3'}.items())
+                self.assertGreaterEqual(len(_load(self.save)), min(interrupt_at - 2, 3))
+                self.assertEqual(os.listdir(Path(self.save).parent), ['cache.pkl'])
+
+    def test_repeated_interrupts_leave_the_last_complete_file(self):
+        _dump({'old': 'kept'}, self.save)
+
+        def interrupted_dump(data, path):
+            Path(path).write_bytes(b'')
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.track(str, [1, 2], nproc=2, save=self.save, keys=[1, 2], save_func=interrupted_dump)
+        self.assertEqual(_load(self.save), {'old': 'kept'})
+        self.assertEqual(os.listdir(Path(self.save).parent), ['cache.pkl'])
+
+    def test_unpicklable_result_does_not_break_the_file(self):
+        _dump({'old': 'kept'}, self.save)
+
+        def judge(i):
+            if i == 0:
+                time.sleep(0.05)
+                raise ValueError('no rating')
+            time.sleep(0.2)
+            return threading.Lock()
+
+        with self.assertRaisesRegex(ValueError, 'no rating'):
+            self.track(judge, [0, 1], nproc=2, save=self.save, keys=[0, 1])
+        self.assertEqual(_load(self.save), {'old': 'kept'})
+        self.assertEqual(os.listdir(Path(self.save).parent), ['cache.pkl'])
+
+    def test_save_keeps_file_permissions(self):
+        _dump({}, self.save)
+        for mode in (0o600, 0o640):
+            with self.subTest(mode=oct(mode)):
+                os.chmod(self.save, mode)
+                self.track(str, [1], save=self.save, keys=[1])
+                self.assertEqual(os.stat(self.save).st_mode & 0o777, mode)
+
+    def test_save_func_fallback_file_is_kept(self):
+
+        def fallback_dump(data, path):
+            _dump(data, str(Path(path).with_suffix('.pkl')))
+
+        save = str(Path(self.save).with_suffix('.json'))
+        Path(save).write_bytes(pickle.dumps({}))
+        self.track(str, [1], save=save, keys=[1], save_func=fallback_dump)
+        self.assertEqual(_load(self.save), {1: '1'})
+
+    def test_failed_save_during_cleanup_does_not_hide_the_error(self):
+
+        def broken_dump(data, path):
+            if data:
+                raise OSError('disk full')
+            _dump(data, path)
+
+        with self.assertRaisesRegex(ValueError, 'no rating'):
+            self.track(self.judge, [0, 1], nproc=2, save=self.save, keys=[0, 1], save_func=broken_dump)
+
+    def test_success_returns_results_in_task_order(self):
+
+        def judge(i):
+            time.sleep(0.05 * (3 - i))
+            return i * 10
+
+        self.assertEqual(self.track(judge, [0, 1, 2], nproc=3, save=self.save, keys=['a', 'b', 'c']), [0, 10, 20])
+        self.assertEqual(_load(self.save), {'a': 0, 'b': 10, 'c': 20})
+
+
+@unittest.skipUnless(os.path.exists('/dev/full'), 'needs /dev/full')
+class TestDumpFullDisk(unittest.TestCase):
+
+    def setUp(self):
+        vlmeval = types.ModuleType('vlmeval')
+        vlmeval.__path__ = ['vlmeval']
+        with mock.patch.dict(sys.modules, {'vlmeval': vlmeval}):
+            self.dump = importlib.import_module('vlmeval.smp.file').dump
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        self.folder = Path(tmpdir.name)
+
+    def test_pkl_raises(self):
+        path = self.folder / 'cache.pkl'
+        path.symlink_to('/dev/full')
+        with self.assertRaises(OSError):
+            self.dump({'a': 1}, str(path))
+
+    def test_json_falls_back_to_pkl(self):
+        path = self.folder / 'cache.json'
+        path.symlink_to('/dev/full')
+        self.dump({'a': 1}, str(path))
+        self.assertEqual(_load(self.folder / 'cache.pkl'), {'a': 1})
 
 
 if __name__ == '__main__':

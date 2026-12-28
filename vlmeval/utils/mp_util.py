@@ -1,11 +1,16 @@
 import asyncio
 import multiprocessing as mp
+import os
 import os.path as osp
+import shutil
+import tempfile
 import time
 from pathlib import Path
 from typing import Callable, Iterable
 
-from ..smp import dump, load
+from ..smp import dump, get_logger, load
+
+logger = get_logger(__name__)
 
 
 def cpu_count():
@@ -21,7 +26,6 @@ def cpu_count():
     except Exception:
         pass
 
-    import os
     return os.cpu_count()
 
 
@@ -84,6 +88,20 @@ def new_func(idx: int, func, inputs):
         return idx, func(*inputs)
 
 
+def _save_atomically(save_func, data, path):
+    """Write to a temporary folder next to `path`, so an interrupted save leaves the old file intact."""
+    path = osp.realpath(path)
+    folder = osp.dirname(path)
+    with tempfile.TemporaryDirectory(dir=folder, prefix='.saving_') as tmpdir:
+        save_func(data, osp.join(tmpdir, osp.basename(path)))
+        # `dump` may fall back to a .pkl file, so move whatever was written.
+        for name in os.listdir(tmpdir):
+            source, target = osp.join(tmpdir, name), osp.join(folder, name)
+            if osp.exists(target):
+                shutil.copymode(target, source)
+            os.replace(source, target)
+
+
 def track_progress_rich(
         func: Callable,
         tasks: Iterable = tuple(),
@@ -93,14 +111,14 @@ def track_progress_rich(
         use_process: bool = False,
         **kwargs) -> list:
 
-    from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+    from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed, wait
 
     from tqdm import tqdm
     save_func = kwargs.pop('save_func', None) or dump
     if save is not None:
         assert osp.exists(osp.dirname(save)) or osp.dirname(save) == ''
         if not osp.exists(save):
-            save_func({}, save)
+            _save_atomically(save_func, {}, save)
     if keys is not None:
         assert len(keys) == len(tasks)
     if not callable(func):
@@ -113,21 +131,40 @@ def track_progress_rich(
     res = load(save) if save is not None else {}
     results = [None for _ in range(len(tasks))]
 
+    futures = []
+
+    def save_finished():
+        if save is None or keys is None:
+            return
+        for key, future in zip(keys, futures):
+            if future.done() and not future.cancelled() and future.exception() is None:
+                res[key] = future.result()[1]
+        try:
+            _save_atomically(save_func, res, save)
+        except Exception as err:
+            logger.error(f'Failed to save finished results to {save}: {type(err).__name__}: {err}')
+
     executor_type = ProcessPoolExecutor if use_process else ThreadPoolExecutor
     with executor_type(max_workers=nproc) as executor:
-        futures = []
+        try:
+            for idx, inputs in enumerate(tasks):
+                future = executor.submit(new_func, idx, func, inputs)
+                futures.append(future)
 
-        for idx, inputs in enumerate(tasks):
-            future = executor.submit(new_func, idx, func, inputs)
-            futures.append(future)
-
-        for future in tqdm(as_completed(futures), total=len(futures)):
-            idx, result = future.result()
-            results[idx] = result
-            if keys is not None:
-                res[keys[idx]] = result
-                save_func(res, save)
+            for future in tqdm(as_completed(futures), total=len(futures)):
+                idx, result = future.result()
+                results[idx] = result
+                if keys is not None:
+                    res[keys[idx]] = result
+                    _save_atomically(save_func, res, save)
+        except BaseException:
+            running = [future for future in futures if not future.cancel()]
+            try:
+                wait(running)
+            finally:
+                save_finished()
+            raise
 
     if save is not None:
-        save_func(res, save)
+        _save_atomically(save_func, res, save)
     return results

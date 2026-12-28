@@ -280,14 +280,17 @@ class NumpyEncoder(json.JSONEncoder):
 # LOAD & DUMP
 def dump(data, f, **kwargs):
     def dump_pkl(data, pth, **kwargs):
-        pickle.dump(data, open(pth, 'wb'))
+        # Leaving `with` flushes the file, so a full disk raises instead of losing data silently.
+        with open(pth, 'wb') as fout:
+            pickle.dump(data, fout)
 
     def dump_json(data, pth, **kwargs):
         # 处理 DataFrame 对象
         if isinstance(data, pd.DataFrame):
             # 转换为 records 格式（列表格式）
             data = data.to_dict('records')
-        json.dump(data, open(pth, 'w'), indent=4, ensure_ascii=False, cls=NumpyEncoder)
+        with open(pth, 'w') as fout:
+            json.dump(data, fout, indent=4, ensure_ascii=False, cls=NumpyEncoder)
 
     def dump_jsonl(data, f, **kwargs):
         lines = [json.dumps(x, ensure_ascii=False, cls=NumpyEncoder) for x in data]
